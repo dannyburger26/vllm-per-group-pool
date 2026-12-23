@@ -1,0 +1,535 @@
+From 8872b9c5c2f80a88e13d4b1e1c751b1724a6b76f Mon Sep 17 00:00:00 2001
+From: dannyburgers <dannyburger@163.com>
+Date: Tue, 22 Dec 2026 18:31:16 +0800
+Subject: [PATCH 1/5] feat(sfa-dcp): fuse DCP address metadata and RoPE direct
+ write
+
+Apply DSpark-SFA-DCP-eager.patch from the DSpark-Agent-Handoff package
+(patch sha256 4baae14775cb517e64dd512a47c606adfa59c46eee07ff364179ee0c0e71e2af)
+on top of the container snapshot.
+
+The patch builds the SFA DCP replicated block table, slot mapping and
+optional cache-scatter coordinates in a single Triton launch
+(vllm_ascend/ops/triton/dcp/replicated_metadata.py) and adds a
+get_sfa_dcp_rope direct-write path for the RoPE tables.
+
+Gated by VLLM_ASCEND_FUSE_SFA_DCP_METADATA (default off) and runtime
+guards: NPU device, no PCP, blocks_per_phys_block == 1, no top-k buffer,
+0 < max_query_len <= 16. Every other case keeps the original path.
+
+Verified locally: git apply --check clean, after-hashes of all 7 files
+equal HANDOFF.json, reproduce.py inspect reports PATCHED for 7/7.
+Not exercised on NPU hardware in this merge.
+
+Signed-off-by: dannyburgers <dannyburger@163.com>
+---
+ .../attention/context_parallel/sfa_cp.py      |  33 +++-
+ .../context_parallel/sfa_dcp_utils.py         |  18 ++
+ vllm_ascend/attention/indexer.py              |  68 ++++++--
+ vllm_ascend/attention/sfa_v1.py               |  10 +-
+ vllm_ascend/envs.py                           |   2 +
+ vllm_ascend/ops/rotary_embedding.py           |  37 ++++
+ .../ops/triton/dcp/replicated_metadata.py     | 163 ++++++++++++++++++
+ 7 files changed, 303 insertions(+), 28 deletions(-)
+ create mode 100644 vllm_ascend/ops/triton/dcp/replicated_metadata.py
+
+diff --git a/vllm_ascend/attention/context_parallel/sfa_cp.py b/vllm_ascend/attention/context_parallel/sfa_cp.py
+index bdb119033..9aeb8ad80 100644
+--- a/vllm_ascend/attention/context_parallel/sfa_cp.py
++++ b/vllm_ascend/attention/context_parallel/sfa_cp.py
+@@ -22,6 +22,7 @@ from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
+     build_sfa_dcp_compact_kv_metadata,
+     build_sfa_dcp_replicated_block_table,
+     build_sfa_dcp_replicated_slot_mapping,
++    can_fuse_dcp_addresses,
+     get_sfa_dcp_local_block_table,
+     get_sfa_dcp_max_local_block_table_cols,
+     get_sfa_pcp_global_metadata,
+@@ -309,14 +310,30 @@ class AscendSFADCPMetadataBuilder(
+         full_dcp_block_table = common_attn_metadata.block_table_tensor
+         num_reqs = common_attn_metadata.num_reqs
+         dcp_block_table = self._get_dcp_local_block_table(full_dcp_block_table, num_reqs)
+-        block_table_replicated_view = self._build_block_table_replicated_view(
+-            dcp_block_table,
+-            common_attn_metadata.seq_lens,
+-        )
+-        slot_mapping_replicated_view = self._build_slot_mapping_replicated_view(
+-            common_attn_metadata,
+-            block_table_replicated_view,
+-        )
++        fused = False
++        if can_fuse_dcp_addresses(self, common_attn_metadata, dcp_block_table):
++            from vllm_ascend.ops.triton.dcp.replicated_metadata import try_build_dcp_addresses
++
++            block_table_replicated_view, _, slot_mapping_replicated_view = self._ensure_replicated_view_buffers(
++                num_reqs, common_attn_metadata.num_input_tokens, dcp_block_table.shape[1]
++            )
++            fused = try_build_dcp_addresses(
++                common_attn_metadata,
++                dcp_block_table,
++                block_table_replicated_view,
++                slot_mapping_replicated_view,
++                self.dcp_size,
++                self.replicated_view_block_size,
++            )
++        if not fused:
++            block_table_replicated_view = self._build_block_table_replicated_view(
++                dcp_block_table,
++                common_attn_metadata.seq_lens,
++            )
++            slot_mapping_replicated_view = self._build_slot_mapping_replicated_view(
++                common_attn_metadata,
++                block_table_replicated_view,
++            )
+ 
+         common_attn_metadata.slot_mapping = slot_mapping_replicated_view
+         common_attn_metadata.block_table_tensor = block_table_replicated_view
+diff --git a/vllm_ascend/attention/context_parallel/sfa_dcp_utils.py b/vllm_ascend/attention/context_parallel/sfa_dcp_utils.py
+index 2dd4156b0..4276fae20 100644
+--- a/vllm_ascend/attention/context_parallel/sfa_dcp_utils.py
++++ b/vllm_ascend/attention/context_parallel/sfa_dcp_utils.py
+@@ -7,8 +7,26 @@ layout without depending on the attention implementation or metadata builders.
+ from typing import Any
+ 
+ import torch
++from vllm.triton_utils import HAS_TRITON
+ from vllm.utils.math_utils import cdiv
+ 
++from vllm_ascend import envs as envs_ascend
++
++_USE_FUSED_METADATA = HAS_TRITON and envs_ascend.VLLM_ASCEND_FUSE_SFA_DCP_METADATA
++
++
++def can_fuse_dcp_addresses(builder: Any, common: Any, local: torch.Tensor) -> bool:
++    """Keep packed pages, PCP and masked indexer writes on their established paths."""
++    return (
++        _USE_FUSED_METADATA
++        and local.device.type == "npu"
++        and not builder.use_pcp
++        and builder.blocks_per_phys_block == 1
++        and getattr(common, "req_topk_buffer_active", None) is None
++        and getattr(common, "max_query_len", None) is not None
++        and 0 < common.max_query_len <= 16
++    )
++
+ 
+ def as_byte_view(x: torch.Tensor) -> torch.Tensor:
+     """Return a byte view for FP8 tensors, preserving their bit patterns."""
+diff --git a/vllm_ascend/attention/indexer.py b/vllm_ascend/attention/indexer.py
+index c8bbdd4b1..42c00015e 100644
+--- a/vllm_ascend/attention/indexer.py
++++ b/vllm_ascend/attention/indexer.py
+@@ -43,6 +43,7 @@ from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
+     build_sfa_dcp_compact_kv_metadata,
+     build_sfa_dcp_replicated_block_table,
+     build_sfa_dcp_replicated_slot_mapping,
++    can_fuse_dcp_addresses,
+     get_sfa_dcp_local_block_table,
+     get_sfa_dcp_max_local_block_table_cols,
+     get_sfa_pcp_global_metadata,
+@@ -59,7 +60,7 @@ from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
+ from vllm_ascend.device.device_op import DeviceOperator
+ from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+ from vllm_ascend.distributed.utils import all_gather_async
+-from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
++from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla, get_sfa_dcp_rope
+ from vllm_ascend.ops.triton.rope import rope_forward_triton_siso
+ from vllm_ascend.ops.triton.sfa_indexer_store import store_indexer_key_scale
+ from vllm_ascend.quantization.methods.kv_cache.turboquant import TURBOQUANT_CACHE_DTYPE
+@@ -1646,7 +1647,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
+         pcp_context: Any | None,
+         pcp_cache_group_idx: int | None,
+         buffer_key: object,
+-    ) -> tuple[torch.Tensor, torch.Tensor]:
++    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+         pcp_slot_mapping = None
+         if self.use_pcp and pcp_context is not None and has_requests_to_run_as_prefill(pcp_context.global_batch):
+             if pcp_cache_group_idx is None:
+@@ -1664,6 +1665,24 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
+             num_reqs,
+             self.max_local_block_table_cols,
+         )
++        if can_fuse_dcp_addresses(self, common_attn_metadata, dcp_block_table):
++            from vllm_ascend.ops.triton.dcp.replicated_metadata import try_build_dcp_addresses
++
++            capacity = common_attn_metadata.num_input_tokens
++            table, _, slots = self._ensure_replicated_view_buffers(
++                num_reqs, capacity, dcp_block_table.shape[1], buffer_key
++            )
++            scatter = self._get_cache_scatter_buffer(slots, buffer_key)
++            if try_build_dcp_addresses(
++                common_attn_metadata,
++                dcp_block_table,
++                table,
++                slots,
++                self.dcp_size,
++                self.replicated_view_block_size,
++                scatter,
++            ):
++                return table, slots, scatter[:capacity]
+         block_table = self._build_block_table_replicated_view(
+             dcp_block_table,
+             common_attn_metadata.seq_lens,
+@@ -1676,7 +1695,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
+         )
+         if pcp_slot_mapping is not None:
+             slot_mapping = pcp_slot_mapping
+-        return block_table, slot_mapping
++        return block_table, slot_mapping, None
+ 
+     def _copy_rope_to_metadata_buffers(
+         self,
+@@ -1843,6 +1862,15 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
+         mask.np[:size] = (~active.numpy()[rows]) | (positions >= ends[-1])
+         slot_mapping.masked_fill_(mask.copy_to_gpu(size), -1)
+ 
++    def _get_cache_scatter_buffer(self, slots: torch.Tensor, buffer_key: object) -> torch.Tensor:
++        if slots.numel() > self._slot_capacity:
++            raise ValueError(f"Indexer cache-write rows {slots.numel()} exceed capacity {self._slot_capacity}")
++        buffer = self._cache_scatter_indices_buffers.get(buffer_key)
++        if buffer is None:
++            buffer = torch.empty((self._slot_capacity, 2), dtype=slots.dtype, device=slots.device)
++            self._cache_scatter_indices_buffers[buffer_key] = buffer
++        return buffer
++
+     def _build_cache_scatter_indices(
+         self,
+         slot_mapping: torch.Tensor,
+@@ -1869,12 +1897,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
+                     rank_slots = slots.view(pcp_size, num_input_tokens)
+                     slots = torch.cat((rank_slots[0, :replicated], rank_slots[:, replicated:].flatten()))
+         slots = slots.view(-1)
+-        if slots.numel() > self._slot_capacity:
+-            raise ValueError(f"Indexer cache-write rows {slots.numel()} exceed capacity {self._slot_capacity}")
+-        buffer = self._cache_scatter_indices_buffers.get(buffer_key)
+-        if buffer is None:
+-            buffer = torch.empty((self._slot_capacity, 2), dtype=slots.dtype, device=slots.device)
+-            self._cache_scatter_indices_buffers[buffer_key] = buffer
++        buffer = self._get_cache_scatter_buffer(slots, buffer_key)
+         indices = buffer[: slots.numel()]
+         # reshape_kv_cache exposes kernel-sized K/scale pages even when one
+         # physical allocation spans several pages. Use that same row width.
+@@ -1899,8 +1922,9 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
+         num_input_tokens = common_attn_metadata.num_input_tokens
+         is_pcp_sharded = uses_pcp_sharded_layout(common_attn_metadata, self.use_pcp)
+         pcp_context = kwargs.get("pcp_context")
++        scatter_indices = None
+         if self.use_dcp:
+-            block_table, slot_mapping = self._build_dcp_cache_metadata(
++            block_table, slot_mapping, scatter_indices = self._build_dcp_cache_metadata(
+                 common_attn_metadata,
+                 pcp_context,
+                 kwargs.get("pcp_cache_group_idx"),
+@@ -1918,7 +1942,10 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
+         input_positions = common_attn_metadata.positions[:num_input_tokens].long()
+         block_size = self.kernel_block_size
+ 
+-        cos, sin = get_cos_and_sin_mla(input_positions, use_cache=use_cached_rope, use_rope=self.use_rope)
++        if scatter_indices is not None and use_cached_rope and self.use_rope:
++            cos, sin = get_sfa_dcp_rope(input_positions)
++        else:
++            cos, sin = get_cos_and_sin_mla(input_positions, use_cache=use_cached_rope, use_rope=self.use_rope)
+         cos = cos[:num_input_tokens]
+         sin = sin[:num_input_tokens]
+         cum_query_lens = common_attn_metadata.query_start_loc[1 : num_reqs + 1]
+@@ -2014,6 +2041,16 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
+                 ),
+             )
+ 
++        if scatter_indices is None:
++            scatter_indices = self._build_cache_scatter_indices(
++                slot_mapping,
++                num_input_tokens,
++                common_attn_metadata.num_actual_tokens,
++                num_decode_tokens,
++                is_pcp_sharded,
++                buffer_key,
++            )
++
+         metadata = AscendSFAIndexerMetadata(
+             num_actual_tokens=common_attn_metadata.num_actual_tokens,
+             slot_mapping=slot_mapping,
+@@ -2023,14 +2060,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
+             sin=sin,
+             cos=cos,
+             block_size=block_size,
+-            cache_scatter_indices=self._build_cache_scatter_indices(
+-                slot_mapping,
+-                num_input_tokens,
+-                common_attn_metadata.num_actual_tokens,
+-                num_decode_tokens,
+-                is_pcp_sharded,
+-                buffer_key,
+-            ),
++            cache_scatter_indices=scatter_indices,
+             actual_seq_lengths_query=actual_seq_lengths_query,
+             actual_seq_lengths_key=actual_seq_lengths_key,
+             num_decode_tokens=num_decode_tokens,
+diff --git a/vllm_ascend/attention/sfa_v1.py b/vllm_ascend/attention/sfa_v1.py
+index a4e7d76e8..f868c5d2d 100644
+--- a/vllm_ascend/attention/sfa_v1.py
++++ b/vllm_ascend/attention/sfa_v1.py
+@@ -31,6 +31,7 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionState
+ from vllm_ascend.attention.context_parallel.common_cp import (
+     get_pcp_num_replicated_tokens,
+ )
++from vllm_ascend.attention.context_parallel.sfa_dcp_utils import can_fuse_dcp_addresses
+ from vllm_ascend.attention.dsa_attn_kv_plan import write_dsa_cache
+ from vllm_ascend.attention.indexer import AscendSFAIndexerCache
+ from vllm_ascend.attention.sparse_flash_mla import (
+@@ -71,7 +72,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
+ from vllm_ascend.distributed.utils import all_gather_async
+ from vllm_ascend.ops.linear import AscendRowParallelLinear
+ from vllm_ascend.ops.linear_op import OProjRowParallelOp
+-from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
++from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla, get_sfa_dcp_rope
+ from vllm_ascend.ops.triton.flash_attention_output import flash_attention_gate, register_flash_attention_gate_warmup
+ from vllm_ascend.ops.triton.pcp_kv_cache import copy_pcp_kv_cache
+ from vllm_ascend.quantization.methods import (
+@@ -814,6 +815,13 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
+ 
+         if self.nope:
+             cos, sin = None, None
++        elif (
++            draft_index is None
++            and self.use_rope
++            and getattr(self, "use_dcp", False)
++            and can_fuse_dcp_addresses(self, common_attn_metadata, block_table)
++        ):
++            cos, sin = get_sfa_dcp_rope(input_positions)
+         else:
+             cos, sin = get_cos_and_sin_mla(input_positions, use_cache=(draft_index is None), use_rope=self.use_rope)
+ 
+diff --git a/vllm_ascend/envs.py b/vllm_ascend/envs.py
+index a81b8b75a..83bca2aff 100644
+--- a/vllm_ascend/envs.py
++++ b/vllm_ascend/envs.py
+@@ -87,6 +87,8 @@ env_variables: dict[str, Callable[[], Any]] = {
+     # In this case, developers need to set this value to "0.9.0" to make sure
+     # that the correct package is installed.
+     "VLLM_VERSION": lambda: os.getenv("VLLM_VERSION", None),
++    # Opt in to the experimental NPU kernels for SFA DCP metadata.
++    "VLLM_ASCEND_FUSE_SFA_DCP_METADATA": lambda: _bool_env("VLLM_ASCEND_FUSE_SFA_DCP_METADATA", False),
+     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
+     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
+     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
+diff --git a/vllm_ascend/ops/rotary_embedding.py b/vllm_ascend/ops/rotary_embedding.py
+index c6e3809ff..6114256f9 100644
+--- a/vllm_ascend/ops/rotary_embedding.py
++++ b/vllm_ascend/ops/rotary_embedding.py
+@@ -92,6 +92,43 @@ def set_cos_and_sin(vllm_config, max_num_reqs, decode_token_per_req, dtype, devi
+         _sin = torch.zeros(1, max_num_batched_tokens, 1, rope_dim, dtype=dtype, device=device)
+ 
+ 
++def get_sfa_dcp_rope(positions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
++    """Gather directly into persistent rows for the standard contiguous MLA layout.
++
++    MRV2 supplies non-negative decode positions and zeroes the padded tail.
++    Interleaved caches and mixed dtypes retain the existing gather and copy.
++    """
++    n = positions.size(0)
++    if (
++        positions.device.type == "npu"
++        and positions.ndim == 1
++        and positions.dtype == torch.int64
++        and positions.is_contiguous()
++        and 0 < n <= 2048
++        and not torch.is_grad_enabled()
++        and _cos_sin_flat is None
++        and _cos_cache is not None
++        and _sin_cache is not None
++        and _cos_mla is not None
++        and _sin_mla is not None
++        and _cos_cache.ndim == 2
++        and _cos_cache.shape == _sin_cache.shape
++        and _cos_cache.shape[1] > 0
++        and _cos_mla.shape == _sin_mla.shape
++        and _cos_mla.shape[1:] == (1, 1, _cos_cache.shape[1])
++        and _cos_mla.shape[0] >= n
++        and all(
++            t.device == positions.device and t.dtype == _cos_cache.dtype and t.is_contiguous()
++            for t in (_cos_cache, _sin_cache, _cos_mla, _sin_mla)
++        )
++    ):
++        cos, sin = _cos_mla[:n], _sin_mla[:n]
++        torch.index_select(_cos_cache, 0, positions, out=cos.view(n, -1))
++        torch.index_select(_sin_cache, 0, positions, out=sin.view(n, -1))
++        return cos, sin
++    return get_cos_and_sin_mla(positions, use_cache=True)
++
++
+ def get_cos_and_sin_mla(positions, use_cache=False, *, use_rope=True):
+     global _cos_cache
+     global _sin_cache
+diff --git a/vllm_ascend/ops/triton/dcp/replicated_metadata.py b/vllm_ascend/ops/triton/dcp/replicated_metadata.py
+new file mode 100644
+index 000000000..be8fae224
+--- /dev/null
++++ b/vllm_ascend/ops/triton/dcp/replicated_metadata.py
+@@ -0,0 +1,163 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Build SFA DCP table, slots and optional indexer write coordinates in one launch."""
++
++from typing import Any
++
++import torch
++from vllm.triton_utils import tl, triton
++
++
++@triton.jit(
++    do_not_specialize=["n", "cap", "live", "width", "src_stride", "dst_stride", "scatter_rows", "tiles", "qtiles"]
++)
++def _sfa_dcp_addresses_kernel(
++    local,
++    lengths,
++    query_start,
++    pos,
++    table,
++    slots,
++    scatter,
++    n,
++    cap,
++    live,
++    width,
++    src_stride,
++    dst_stride,
++    scatter_rows,
++    tiles,
++    qtiles,
++    CP: tl.constexpr,
++    PAGE: tl.constexpr,
++    ROWS: tl.constexpr,
++    WITH_SCATTER: tl.constexpr,
++    COLS: tl.constexpr,
++    TOKENS: tl.constexpr,
++    PAD: tl.constexpr,
++):
++    pid = tl.program_id(0)
++    table_jobs = n * tiles
++    if pid < table_jobs:
++        row = pid // tiles
++        table_col = (pid % tiles) * COLS + tl.arange(0, COLS)
++        valid_col = table_col < width
++        table_page = tl.load(local + row * src_stride + table_col // CP, mask=valid_col, other=0)
++        table_active = tl.load(lengths + row) > 0
++        tl.store(
++            table + row * dst_stride + table_col,
++            tl.where(table_active, table_page * CP + table_col % CP, 0),
++            mask=valid_col,
++        )
++    elif pid < table_jobs + qtiles:
++        token = (pid - table_jobs) * TOKENS + tl.arange(0, TOKENS)
++        r = tl.arange(0, ROWS)
++        ends = tl.load(query_start + r + 1, mask=r < n, other=2147483647)
++        # Equivalent to searchsorted(ends, token, right=True), including empty rows.
++        req = tl.sum((token[:, None] >= ends[None, :]).to(tl.int32), axis=1)
++        valid = (token < live) & (req < n)
++        position = tl.load(pos + token, mask=valid, other=0).to(tl.int32)
++        col = position // PAGE
++        valid = valid & (position >= 0) & (col < width)
++        # Token programs never read a table being written by sibling programs.
++        src = tl.where(valid, req * src_stride + col // CP, 0)
++        page = tl.load(local + src, mask=valid, other=0)
++        active = tl.load(lengths + tl.where(valid, req, 0), mask=valid, other=0) > 0
++        block = tl.where(active, page * CP + col % CP, 0)
++        offset = position % PAGE
++        slot = tl.where(valid, block * PAGE + offset, -1)
++        tl.store(slots + token, slot, mask=token < cap)
++        if WITH_SCATTER:
++            pair = tl.join(tl.where(valid, block, -1), tl.where(valid, offset, PAGE - 1))
++            index = (pid - table_jobs) * TOKENS * 2 + tl.arange(0, TOKENS * 2)
++            tl.store(scatter + index, tl.reshape(pair, (TOKENS * 2,)), mask=index < scatter_rows * 2)
++    else:
++        if WITH_SCATTER:
++            # Keep the entire captured tail consistent with floor-div/mod of PAD_SLOT_ID=-1.
++            tail = (qtiles * TOKENS + (pid - table_jobs - qtiles) * PAD) * 2 + tl.arange(0, PAD * 2)
++            tl.store(scatter + tail, tl.where(tail % 2 == 0, -1, PAGE - 1), mask=tail < scatter_rows * 2)
++
++
++def try_build_dcp_addresses(
++    meta: Any,
++    local: torch.Tensor,
++    table: torch.Tensor,
++    slots: torch.Tensor,
++    dcp: int,
++    page_size: int,
++    scatter: torch.Tensor | None = None,
++) -> bool:
++    """The caller owns all output buffers and handles unsupported cache layouts."""
++    n = meta.num_reqs
++    cap = meta.num_input_tokens
++    live = min(cap, meta.num_actual_tokens)
++    if not (
++        local.device.type == "npu"
++        and 0 < n <= 128
++        and 0 < cap <= 2048
++        and live > 0
++        and dcp > 1
++        and page_size in (64, 128, 256)
++        and local.ndim == 2
++        and local.size(0) == n
++        and local.size(1) > 0
++        and table.shape == (n, local.size(1) * dcp)
++        and slots.shape == (cap,)
++        and local.stride(0) * n < 2**31
++        and table.stride(0) * n < 2**31
++    ):
++        return False
++    seq, qsl, pos = meta.seq_lens, meta.query_start_loc, meta.positions
++    if not (
++        seq.ndim == qsl.ndim == pos.ndim == 1
++        and seq.numel() >= n
++        and qsl.numel() >= n + 1
++        and pos.numel() >= cap
++        and pos.dtype in (torch.int32, torch.int64)
++        and pos.device == local.device
++        and pos.stride(0) == 1
++        and all(
++            t.device == local.device and t.dtype == torch.int32 and t.stride(-1) == 1
++            for t in (local, table, slots, qsl, seq)
++        )
++    ):
++        return False
++    if scatter is not None and not (
++        scatter.device == local.device
++        and scatter.is_contiguous()
++        and scatter.dtype == torch.int32
++        and scatter.ndim == 2
++        and scatter.size(1) == 2
++        and cap <= scatter.size(0) < 2**30
++    ):
++        return False
++    cols, tokens, pad = 256, 32, 256
++    tiles = triton.cdiv(table.size(1), cols)
++    qtiles = triton.cdiv(cap, tokens)
++    scatter_rows = 0 if scatter is None else scatter.size(0)
++    extra = triton.cdiv(max(0, scatter_rows - qtiles * tokens), pad)
++    _sfa_dcp_addresses_kernel[(n * tiles + qtiles + extra,)](
++        local,
++        seq,
++        qsl,
++        pos,
++        table,
++        slots,
++        scatter,
++        n,
++        cap,
++        live,
++        table.size(1),
++        local.stride(0),
++        table.stride(0),
++        scatter_rows,
++        tiles,
++        qtiles,
++        dcp,
++        page_size,
++        32 if n <= 32 else 128,
++        scatter is not None,
++        cols,
++        tokens,
++        pad,
++    )
++    return True
+-- 
+2.50.1 (Apple Git-155)
+
